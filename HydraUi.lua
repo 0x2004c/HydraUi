@@ -1,6 +1,6 @@
--- Hidra Hub UI library. One window with grouped tabs, two-column sections and the
+-- Hydra Hub UI library. One window with grouped tabs, two-column sections and the
 -- usual controls. Every control keeps its value in Library.flags[flag], which is what
--- profiles save and load. Returns the Library table.
+-- profiles save and load. Text uses Gotham Black. Returns Library.
 local playersService = game:GetService("Players")
 local userInputService = game:GetService("UserInputService")
 local tweenService = game:GetService("TweenService")
@@ -11,34 +11,101 @@ local runService = game:GetService("RunService")
 local localPlayer = playersService.LocalPlayer
 local rgb = Color3.fromRGB
 local WHITE = Color3.new(1, 1, 1)
+local BLACK = Color3.new(0, 0, 0)
+local NONE = { WHITE, 1 } -- colour pair for "no background"
 
--- Colours and transparencies mirror the approved HTML mock (teste-hub-lib.html).
+local MONO = "rbxasset://fonts/families/RobotoMono.json"
+
+-- Gotham Black. Preferred: the TTF at fonts/Gotham-Black.ttf in the executor workspace, wrapped in a
+-- one-face font family JSON so getcustomasset can feed FontFace (DrawFont.Register only reaches Drawing
+-- objects, not TextLabels). Fallback: Roblox's bundled Gotham at Heavy, the face Enum.Font.GothamBlack uses.
+local GOTHAM_BUILTIN = "rbxasset://fonts/families/GothamSSm.json"
+local HAS_FONT_FILES = typeof(getcustomasset) == "function" and typeof(writefile) == "function"
+	and typeof(readfile) == "function" and typeof(isfile) == "function"
+
+-- Wraps a workspace TTF in a one-face family JSON and returns the family's content id for Font.new,
+-- or nil when the executor lacks the file functions, the TTF is missing or getcustomasset fails.
+local function registerFont(ttf, json, name, weight)
+	if not HAS_FONT_FILES then
+		return nil
+	end
+	local ok, family = pcall(function()
+		if not isfile(ttf) then
+			return nil
+		end
+		writefile(json, httpService:JSONEncode({
+			name = name,
+			faces = { { name = "Regular", weight = weight, style = "normal", assetId = getcustomasset(ttf) } },
+		}))
+		return getcustomasset(json)
+	end)
+	if not ok then
+		warn(`[HydraUi] font {ttf} failed:`, family)
+	end
+	return if ok then family else nil
+end
+
+local FONT_FAMILY = registerFont("fonts/Gotham-Black.ttf", "fonts/GothamBlack.json", "GothamBlack", 900) or GOTHAM_BUILTIN
+
+-- Hugeicons: an icon font whose stylesheet maps .hgi-<name>::before to a codepoint. Icons become TextLabels
+-- showing that glyph. Needs fonts/hugeicons.ttf and fonts/icons.css in the executor workspace.
+local ICON_FAMILY = registerFont("fonts/hugeicons.ttf", "fonts/Hugeicons.json", "Hugeicons", 400)
+local HugeGlyphs = {} -- hugeicons name -> utf8 character
+if ICON_FAMILY then
+	local ok, css = pcall(readfile, "fonts/icons.css")
+	if ok and type(css) == "string" then
+		for name, block in string.gmatch(css, "%.hgi%-([%w%-]+)%s*::?before%s*{(.-)}") do
+			local hex = string.match(block, "content%s*:%s*['\"]\\(%x+)")
+			if hex then
+				HugeGlyphs[name] = utf8.char(tonumber(hex, 16))
+			end
+		end
+	end
+end
+if next(HugeGlyphs) == nil then
+	warn("[HydraUi] Hugeicons not loaded (fonts/hugeicons.ttf + fonts/icons.css); icons stay blank")
+end
+
+-- The window's look. Colour pairs are { Color3, transparency }.
 local Theme = {
+	size = Vector2.new(800, 500),
 	accent = rgb(229, 50, 62),
 	deep = rgb(58, 3, 6), -- dark end of every accent gradient
+	opacity = 72,
 	window = rgb(36, 31, 33),
-	windowTransparency = 0.28,
-	panelTransparency = 0.965, -- white over the window
-	rowTransparency = 0.955,
-	rowHoverTransparency = 0.915,
-	field = rgb(0, 0, 0),
-	fieldTransparency = 0.8,
-	lineTransparency = 0.915, -- white strokes
-	lineStrongTransparency = 0.83,
+	panel = { WHITE, 0.965 },
+	panelStroke = { WHITE, 0.915 },
+	row = { WHITE, 0.955 },
+	rowHover = { WHITE, 0.915 },
+	rowStroke = { WHITE, 0.945 },
+	paragraph = NONE,
+	paragraphStroke = { WHITE, 0.88 },
+	field = { BLACK, 0.8 },
+	fieldStroke = { WHITE, 0.915 },
+	line = { WHITE, 0.915 },
+	lineStrong = { WHITE, 0.83 },
+	tabActive = { WHITE, 0.82 },
+	tabHover = { WHITE, 0.955 },
 	popover = rgb(36, 38, 43),
+	dialog = rgb(40, 42, 47),
 	text = rgb(243, 242, 246),
 	sub = rgb(170, 168, 180),
 	dim = rgb(122, 120, 132),
 	danger = rgb(240, 106, 128),
+	onAccent = WHITE,
+	switchOff = { WHITE, 0.89 },
 	knobOff = rgb(207, 205, 216),
-	font = "rbxasset://fonts/families/Montserrat.json",
+	knobOn = WHITE,
+	sliderKnob = WHITE,
+	radius = { window = 12, panel = 9, row = 7, field = 7, tab = 7 },
+	gap = 8,
 }
 
-local WINDOW_SIZE = Vector2.new(800, 500) -- design size in pixels; UIScale shrinks it on small screens
 local SIDEBAR_WIDTH = 188
 local COMPACT_SIDEBAR_WIDTH = 58
 local COMPACT_BELOW = 720 -- screen width in pixels under which tabs show icons only and sections stack
 local CONTROL_WIDTH = 130 -- dropdowns and text inputs
+local TREE_WIDTH, TREE_HEIGHT = 360, 320 -- tree popover: wider and taller than a dropdown's
 local TOAST_WIDTH = 300
 local MAX_TOASTS = 5 -- the oldest slides out when a sixth arrives
 -- Minimized bar: top centre, below Roblox's topbar buttons row height.
@@ -53,45 +120,62 @@ local STAT_GOOD = rgb(105, 207, 161)
 local STAT_FAIR = rgb(255, 196, 92)
 local BLUR_SIZE = 12
 local AUTOSAVE_DELAY = 1 -- seconds after the last change before the auto save writes
+local BUILD_BUDGET = 0.004 -- seconds of building per frame before yielding (tuning choice, not measured)
 local FAST = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-local ACCENT_PRESETS = { rgb(229, 50, 62), rgb(255, 122, 69), rgb(176, 130, 252), rgb(93, 193, 218), rgb(105, 207, 161) }
+local SLIDE = TweenInfo.new(0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local ACCENT_PRESETS = { rgb(229, 50, 62), rgb(0, 120, 212), WHITE, rgb(255, 122, 69), rgb(176, 130, 252), rgb(93, 193, 218), rgb(105, 207, 161) }
 local KEY_NAMES = { RightShift = "RShift", LeftShift = "LShift", RightControl = "RCtrl", LeftControl = "LCtrl", RightAlt = "RAlt", LeftAlt = "LAlt" }
 
--- Lucide icons uploaded to Roblox (ids from the Fluent library's icon table).
--- Add an icon: add a row; tabs and buttons take the key or a raw rbxassetid.
-local Icons = {
-	["alert-triangle"] = "rbxassetid://10709753149",
-	["arrow-up-right"] = "rbxassetid://10709768787",
-	["bell"] = "rbxassetid://10709775704",
-	["bug"] = "rbxassetid://10709782845",
-	["check"] = "rbxassetid://10709790644",
-	["chevron-down"] = "rbxassetid://10709790948",
-	["crosshair"] = "rbxassetid://10709818534",
-	["download"] = "rbxassetid://10723344270",
-	["egg"] = "rbxassetid://10723345518",
-	["eye"] = "rbxassetid://10723346959",
-	["gauge"] = "rbxassetid://10723395708",
-	["gem"] = "rbxassetid://10723396000",
-	["home"] = "rbxassetid://10723407389",
-	["info"] = "rbxassetid://10723415903",
-	["keyboard"] = "rbxassetid://10723416765",
-	["layers"] = "rbxassetid://10723424505",
-	["minus"] = "rbxassetid://10734896206",
-	["palette"] = "rbxassetid://10734910430",
-	["power"] = "rbxassetid://10734930466",
-	["refresh-cw"] = "rbxassetid://10734933222",
-	["rocket"] = "rbxassetid://10734934585",
-	["save"] = "rbxassetid://10734941499",
-	["search"] = "rbxassetid://10734943674",
-	["settings"] = "rbxassetid://10734950309",
-	["sliders"] = "rbxassetid://10734963400",
-	["sword"] = "rbxassetid://10734975486",
-	["target"] = "rbxassetid://10734977012",
-	["trash-2"] = "rbxassetid://10747362241",
-	["user"] = "rbxassetid://10747373176",
-	["wrench"] = "rbxassetid://10747383470",
-	["x"] = "rbxassetid://10747384394",
+-- Short icon keys used by the library and hubs -> Hugeicons name (unverified against your icons.css;
+-- a missing one warns once and shows blank). Any other string is looked up as a Hugeicons name directly.
+local HugeNames = {
+	["alert-triangle"] = "alert-02",
+	["arrow-up-right"] = "arrow-up-right-01",
+	["bell"] = "notification-01",
+	["bug"] = "bug-01",
+	["check"] = "tick-02",
+	["chevron-down"] = "arrow-down-01",
+	["crosshair"] = "target-02",
+	["download"] = "download-01",
+	["egg"] = "egg",
+	["eye"] = "view",
+	["gauge"] = "dashboard-speed-01",
+	["gem"] = "diamond",
+	["home"] = "home-01",
+	["info"] = "information-circle",
+	["keyboard"] = "keyboard",
+	["layers"] = "layers-01",
+	["minus"] = "minus-sign",
+	["palette"] = "paint-board",
+	["power"] = "shut-down",
+	["refresh-cw"] = "refresh",
+	["rocket"] = "rocket-01",
+	["save"] = "floppy-disk",
+	["search"] = "search-01",
+	["settings"] = "settings-01",
+	["sliders"] = "sliders-horizontal",
+	["sword"] = "sword-01",
+	["target"] = "target-01",
+	["trash-2"] = "delete-02",
+	["user"] = "user",
+	["wrench"] = "wrench-01",
+	["x"] = "cancel-01",
 }
+local missingGlyphs = {}
+
+-- The Hugeicons character for an icon key; "" (and one warning) when the stylesheet lacks it.
+local function hugeGlyph(name)
+	if type(name) ~= "string" then
+		return ""
+	end
+	local huge = HugeNames[name] or name
+	local glyph = HugeGlyphs[huge]
+	if not glyph and ICON_FAMILY and not missingGlyphs[huge] then
+		missingGlyphs[huge] = true
+		warn(`[HydraUi] icons.css has no hgi-{huge}`)
+	end
+	return glyph or ""
+end
 
 local Library = {
 	flags = {},
@@ -99,6 +183,7 @@ local Library = {
 	connections = {},
 	themed = {}, -- { object, property } painted with the accent
 	gradients = {}, -- long-lived accent gradients
+	painters = {}, -- { object, fn } re-run by Library.repaint
 	searchIndex = {},
 	keybinds = {},
 	accent = Theme.accent,
@@ -108,15 +193,46 @@ local Library = {
 	capturing = false, -- a keybind is waiting for a key
 	dragging = nil, -- function(point) while a slider or picker is held
 	window = nil,
-	icons = Icons,
 }
 
--- Instance helpers. Layout comes from UIListLayout/UIFlexItem; offsets only for small parts.
-local UI = {
-	regular = Font.new(Theme.font, Enum.FontWeight.Medium),
-	semibold = Font.new(Theme.font, Enum.FontWeight.SemiBold),
-	bold = Font.new(Theme.font, Enum.FontWeight.Bold),
-}
+-- Instance helpers. Colours given as a string are Theme keys.
+local UI = {}
+
+-- Spreads building the window over frames: called before each section and row, it lets a frame
+-- pass once BUILD_BUDGET is spent, so a big hub no longer freezes the game while its tabs are made.
+local buildStart = os.clock()
+function UI.pace()
+	if os.clock() - buildStart < BUILD_BUDGET then
+		return
+	end
+	-- Rows made from a callback that can't yield (a metamethod, a C boundary) are built in one go.
+	if coroutine.isyieldable() then
+		task.wait()
+	end
+	buildStart = os.clock()
+end
+
+function UI.font(weight)
+	if weight == "mono" then
+		return Font.new(MONO)
+	end
+	return Font.new(FONT_FAMILY, Enum.FontWeight.Heavy) -- single face: every weight renders as Black
+end
+
+function UI.image(name)
+	if type(name) == "number" or (type(name) == "string" and string.match(name, "^%d+$")) then
+		return `rbxassetid://{name}`
+	end
+	return name
+end
+
+-- Real images (dropdown pictures, logos): asset ids, content urls, or "" for a picture filled in later.
+function UI.isImage(name)
+	if type(name) ~= "string" then
+		return type(name) == "number"
+	end
+	return name == "" or string.match(name, "^%d+$") ~= nil or string.find(name, "://", 1, true) ~= nil
+end
 
 function UI.new(class, properties, parent)
 	local object = Instance.new(class)
@@ -125,6 +241,36 @@ function UI.new(class, properties, parent)
 	end
 	object.Parent = parent
 	return object
+end
+
+-- Runs fn now and again on every Library.repaint, while object stays in the game.
+function UI.paint(object, fn)
+	fn()
+	table.insert(Library.painters, { object = object, fn = fn })
+end
+
+function Library.repaint()
+	local alive = {}
+	for _, painter in Library.painters do
+		if painter.object.Parent then
+			local ok, problem = pcall(painter.fn)
+			if not ok then
+				warn("[HydraUi] paint", problem)
+			end
+			table.insert(alive, painter)
+		end
+	end
+	Library.painters = alive
+end
+
+function UI.setFill(object, pair)
+	object.BackgroundColor3 = pair[1]
+	object.BackgroundTransparency = pair[2]
+end
+
+function UI.setStroke(stroke, pair)
+	stroke.Color = pair[1]
+	stroke.Transparency = pair[2]
 end
 
 function UI.frame(parent, properties)
@@ -142,24 +288,62 @@ function UI.button(parent, properties)
 	return UI.new("TextButton", properties, parent)
 end
 
-function UI.text(parent, text, size, color, font, properties)
+-- color: Theme key ("text", "sub", ...) or a Color3. weight: "regular", "label", "semibold", "bold" or "mono".
+function UI.text(parent, text, size, color, weight, properties)
 	properties = properties or {}
 	properties.BackgroundTransparency = 1
 	properties.Text = text
 	properties.TextSize = size
-	properties.TextColor3 = color
-	properties.FontFace = font or UI.regular
 	properties.TextXAlignment = properties.TextXAlignment or Enum.TextXAlignment.Left
-	return UI.new("TextLabel", properties, parent)
+	local label = UI.new("TextLabel", properties, parent)
+	if type(color) ~= "string" then
+		label.TextColor3 = color
+	end
+	UI.paint(label, function()
+		label.FontFace = UI.font(weight)
+		if type(color) == "string" then
+			label.TextColor3 = Theme[color]
+		end
+	end)
+	return label
 end
 
+-- A Hugeicons glyph (TextLabel), or an ImageLabel for real images (see UI.isImage).
+-- Colour it with UI.tint, which handles both.
 function UI.icon(parent, name, size, color, properties)
 	properties = properties or {}
 	properties.BackgroundTransparency = 1
-	properties.Image = Icons[name] or name
-	properties.ImageColor3 = color
 	properties.Size = UDim2.fromOffset(size, size)
-	return UI.new("ImageLabel", properties, parent)
+	local icon
+	if UI.isImage(name) then
+		properties.Image = UI.image(name)
+		icon = UI.new("ImageLabel", properties, parent)
+	else
+		properties.ScaleType = nil -- image-only
+		properties.Text = hugeGlyph(name)
+		properties.TextSize = size
+		if ICON_FAMILY then
+			properties.FontFace = Font.new(ICON_FAMILY)
+		end
+		icon = UI.new("TextLabel", properties, parent)
+	end
+	if type(color) == "string" then
+		UI.paint(icon, function()
+			UI.tint(icon, Theme[color])
+		end)
+	else
+		UI.tint(icon, color)
+	end
+	return icon
+end
+
+-- The colour property an icon uses: TextColor3 for glyphs, ImageColor3 for images.
+function UI.tintProperty(icon)
+	return if icon:IsA("TextLabel") then "TextColor3" else "ImageColor3"
+end
+
+function UI.tint(icon, color)
+	icon[UI.tintProperty(icon)] = color
 end
 
 -- radius nil means fully round.
@@ -171,7 +355,7 @@ function UI.stroke(object, transparency, color)
 	return UI.new("UIStroke", {
 		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
 		Color = color or WHITE,
-		Transparency = transparency or Theme.lineTransparency,
+		Transparency = transparency or Theme.line[2],
 	}, object)
 end
 
@@ -182,6 +366,13 @@ function UI.padding(object, left, right, top, bottom)
 		PaddingTop = UDim.new(0, top or 0),
 		PaddingBottom = UDim.new(0, bottom or top or 0),
 	}, object)
+end
+
+function UI.setPadding(padding, left, right, top, bottom)
+	padding.PaddingLeft = UDim.new(0, left)
+	padding.PaddingRight = UDim.new(0, right or left)
+	padding.PaddingTop = UDim.new(0, top or 0)
+	padding.PaddingBottom = UDim.new(0, bottom or top or 0)
 end
 
 function UI.list(object, direction, gap, vertical, horizontal)
@@ -204,12 +395,20 @@ function UI.tween(object, properties, info)
 	return tween
 end
 
-function UI.hover(button, rest, over)
+-- rest and over are Theme keys of colour pairs ("none" for no background). skip() true leaves it alone.
+function UI.hover(button, rest, over, skip)
+	local function pair(key)
+		return if key == "none" then NONE else Theme[key]
+	end
 	button.MouseEnter:Connect(function()
-		UI.tween(button, { BackgroundTransparency = over })
+		if not (skip and skip()) then
+			UI.tween(button, { BackgroundColor3 = pair(over)[1], BackgroundTransparency = pair(over)[2] })
+		end
 	end)
 	button.MouseLeave:Connect(function()
-		UI.tween(button, { BackgroundTransparency = rest })
+		if not (skip and skip()) then
+			UI.tween(button, { BackgroundColor3 = pair(rest)[1], BackgroundTransparency = pair(rest)[2] })
+		end
 	end)
 end
 
@@ -224,8 +423,8 @@ function UI.accent(object, property)
 	return object
 end
 
--- Accent gradient over a white background. Short-lived objects (toasts, popovers)
--- pass keep = false so they don't pile up in Library.gradients.
+-- Accent gradient over a white background.
+-- Short-lived objects (toasts, popovers) pass keep = false so they don't pile up in Library.gradients.
 function UI.gradient(object, keep)
 	local gradient = UI.new("UIGradient", { Color = UI.accentSequence() }, object)
 	if keep ~= false then
@@ -234,34 +433,38 @@ function UI.gradient(object, keep)
 	return gradient
 end
 
--- Dark field look shared by inputs, dropdowns and keybinds. Returns the stroke.
+-- Field look shared by inputs, dropdowns and keybinds. Returns the stroke.
 function UI.field(object)
-	object.BackgroundColor3 = Theme.field
-	object.BackgroundTransparency = Theme.fieldTransparency
 	object.BorderSizePixel = 0
-	UI.corner(object, 7)
-	return UI.stroke(object)
+	local corner = UI.corner(object, 7)
+	local stroke = UI.stroke(object)
+	UI.paint(object, function()
+		UI.setFill(object, Theme.field)
+		corner.CornerRadius = UDim.new(0, Theme.radius.field)
+		UI.setStroke(stroke, Theme.fieldStroke)
+	end)
+	return stroke
 end
 
 function UI.textbox(parent, properties)
-	properties.BackgroundTransparency = Theme.fieldTransparency
 	properties.Text = properties.Text or ""
 	properties.ClearTextOnFocus = false
-	properties.FontFace = UI.regular
 	properties.TextSize = 12
-	properties.TextColor3 = Theme.text
-	properties.PlaceholderColor3 = Theme.dim
-	properties.TextXAlignment = Enum.TextXAlignment.Left
+	properties.TextXAlignment = properties.TextXAlignment or Enum.TextXAlignment.Left
 	local box = UI.new("TextBox", properties, parent)
 	local stroke = UI.field(box)
 	UI.padding(box, 9)
+	UI.paint(box, function()
+		box.FontFace = UI.font("regular")
+		box.TextColor3 = Theme.text
+		box.PlaceholderColor3 = Theme.dim
+	end)
 	box.Focused:Connect(function()
 		stroke.Color = Library.accent
 		stroke.Transparency = 0.35
 	end)
 	box.FocusLost:Connect(function()
-		stroke.Color = WHITE
-		stroke.Transparency = Theme.lineTransparency
+		UI.setStroke(stroke, Theme.fieldStroke)
 	end)
 	return box
 end
@@ -287,9 +490,89 @@ function UI.draggable(hitbox, onMove)
 	end)
 end
 
+-- Track and value box. spec: min, max, step, suffix. commit(value) runs on drag and typing;
+-- show(value) snaps it to the step, draws it and returns it. keep: as UI.gradient (false inside popovers).
+function UI.slider(parent, spec, width, commit, keep)
+	local step = spec.step or 1
+	local decimals = UI.decimals(step)
+	local holder = UI.frame(parent, { Name = "Slider", Size = UDim2.fromOffset(width, 26), Active = true })
+	UI.list(holder, Enum.FillDirection.Horizontal, 8, Enum.VerticalAlignment.Center)
+	local track = UI.button(holder, { Name = "Track", Size = UDim2.new(1, -60, 0, 18), LayoutOrder = 1 })
+	local bar = UI.frame(track, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 4), BackgroundTransparency = 0 })
+	UI.corner(bar)
+	local fill = UI.frame(bar, { Size = UDim2.fromScale(0, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 0 })
+	UI.corner(fill)
+	UI.gradient(fill, keep)
+	local knob = UI.frame(track, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(13, 13), BackgroundTransparency = 0, ZIndex = 2 })
+	UI.corner(knob)
+	UI.accent(UI.new("UIStroke", { Thickness = 3, Transparency = 0.6 }, knob), "Color")
+	UI.paint(holder, function()
+		UI.setFill(bar, { WHITE, 0.88 })
+		knob.BackgroundColor3 = Theme.sliderKnob
+	end)
+	local box = UI.textbox(holder, { Name = "Value", Size = UDim2.fromOffset(52, 26), LayoutOrder = 2, TextXAlignment = Enum.TextXAlignment.Center })
+	box:FindFirstChildOfClass("UIPadding"):Destroy()
+	local current = spec.min
+	local function show(value)
+		value = tonumber(value) or spec.min
+		value = math.clamp(spec.min + math.round((value - spec.min) / step) * step, spec.min, spec.max)
+		local text = string.format(`%.{decimals}f`, value)
+		current = tonumber(text)
+		local alpha = (current - spec.min) / (spec.max - spec.min)
+		fill.Size = UDim2.fromScale(alpha, 1)
+		knob.Position = UDim2.fromScale(alpha, 0.5)
+		box.Text = text .. (spec.suffix or "")
+		return current
+	end
+	UI.draggable(track, function(point)
+		local alpha = math.clamp((point.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+		local value = spec.min + alpha * (spec.max - spec.min)
+		if math.abs(value - current) >= step / 2 then
+			commit(value)
+		end
+	end)
+	box.Focused:Connect(function()
+		box.Text = tostring(current)
+	end)
+	box.FocusLost:Connect(function()
+		commit(string.match(box.Text, "[-%d%.]+"))
+	end)
+	return holder, show
+end
+
+-- Scrolling list for popover options, LayoutOrder 2 (a filter box goes at 1).
+function UI.scroller(parent)
+	local list = UI.new("ScrollingFrame", {
+		Name = "Options",
+		Size = UDim2.fromScale(1, 0),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		ScrollBarImageColor3 = WHITE,
+		ScrollBarImageTransparency = 0.8,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(),
+		LayoutOrder = 2,
+	}, parent)
+	UI.list(list, Enum.FillDirection.Vertical, 2)
+	return list
+end
+
+function UI.clear(object)
+	for _, child in object:GetChildren() do
+		if child:IsA("GuiObject") then
+			child:Destroy()
+		end
+	end
+end
+
 function UI.decimals(step)
 	local fraction = string.match(tostring(step), "%.(%d+)")
 	return if fraction then #fraction else 0
+end
+
+function UI.escape(text)
+	return (string.gsub(text, "[&<>\"']", { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;", ["'"] = "&apos;" }))
 end
 
 function Library.connect(signal, callback)
@@ -314,8 +597,8 @@ function Library.setAccent(color)
 		gradient.Color = sequence
 	end
 	local window = Library.window
-	if window and window.current then
-		window.current.glyph.ImageColor3 = color
+	if window then
+		window:renderTabs()
 	end
 end
 
@@ -334,7 +617,6 @@ function Library.register(flag, element, default)
 	end
 	return element
 end
-
 
 -- Flags as JSON-safe data. Profile bookkeeping flags (__profile*) are left out.
 function Library.snapshot()
@@ -526,23 +808,28 @@ Window.__index = Window
 -- Row shared by every control: title, optional description, control on the right.
 -- Returns row, title label, stroke, description label (or nil).
 function Section:row(spec, hoverable)
+	UI.pace()
 	self.count += 1
 	self.tab.weights[self.column] += if spec.description then 1.4 else 1
-	local row = UI.button(self.frame, {
+	local row = UI.button(self.body, {
 		Name = spec.title,
 		Size = UDim2.new(1, 0, 0, 40),
 		AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundTransparency = Theme.rowTransparency,
 		LayoutOrder = self.count,
 	})
-	UI.corner(row, 7)
-	local stroke = UI.stroke(row, 0.945)
+	local corner = UI.corner(row, 7)
+	local stroke = UI.stroke(row)
 	UI.padding(row, 11, 11, 7, 7)
 	UI.list(row, Enum.FillDirection.Horizontal, 12, Enum.VerticalAlignment.Center)
+	UI.paint(row, function()
+		UI.setFill(row, Theme.row)
+		corner.CornerRadius = UDim.new(0, Theme.radius.row)
+		UI.setStroke(stroke, Theme.rowStroke)
+	end)
 	local label = UI.frame(row, { Name = "Label", Size = UDim2.new(), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 1 })
 	UI.fill(label)
 	UI.list(label, Enum.FillDirection.Vertical, 2)
-	local title = UI.text(label, spec.title, 13, Theme.text, UI.semibold, {
+	local title = UI.text(label, spec.title, 13, "text", "label", {
 		Size = UDim2.new(1, 0, 0, 15),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		TextWrapped = true,
@@ -550,7 +837,7 @@ function Section:row(spec, hoverable)
 	})
 	local description
 	if spec.description then
-		description = UI.text(label, spec.description, 11, Theme.sub, UI.regular, {
+		description = UI.text(label, spec.description, 11, "sub", "regular", {
 			Size = UDim2.new(1, 0, 0, 13),
 			AutomaticSize = Enum.AutomaticSize.Y,
 			TextWrapped = true,
@@ -558,7 +845,7 @@ function Section:row(spec, hoverable)
 		})
 	end
 	if hoverable then
-		UI.hover(row, Theme.rowTransparency, Theme.rowHoverTransparency)
+		UI.hover(row, "row", "rowHover")
 	end
 	table.insert(Library.searchIndex, { title = spec.title, tab = self.tab, section = self.title, row = row, stroke = stroke })
 	return row, title, stroke, description
@@ -567,19 +854,43 @@ end
 -- spec: title, description, default, callback(value)
 function Section:addToggle(flag, spec)
 	local row = self:row(spec, true)
-	local track = UI.frame(row, { Name = "Switch", Size = UDim2.fromOffset(38, 20), BackgroundColor3 = WHITE, BackgroundTransparency = 0.89, LayoutOrder = 2 })
+	local track = UI.frame(row, { Name = "Switch", Size = UDim2.fromOffset(38, 20), BackgroundTransparency = 0, LayoutOrder = 2 })
 	UI.corner(track)
 	local fill = UI.frame(track, { Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE })
 	UI.corner(fill)
 	UI.gradient(fill)
-	local knob = UI.frame(track, { Size = UDim2.fromOffset(14, 14), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = Theme.knobOff, BackgroundTransparency = 0, ZIndex = 2 })
+	local knob = UI.frame(track, { Size = UDim2.fromOffset(14, 14), BackgroundTransparency = 0, ZIndex = 2 })
 	UI.corner(knob)
+
+	local function render(animate)
+		local on = Library.flags[flag] == true
+		local width, height, size = 38, 20, 14
+		local inset = (height - size) / 2
+		track.Size = UDim2.fromOffset(width, height)
+		knob.Size = UDim2.fromOffset(size, size)
+		UI.setFill(track, Theme.switchOff)
+		local goal = {
+			Position = UDim2.fromOffset(if on then width - size - inset else inset, inset),
+			BackgroundColor3 = if on then Theme.knobOn else Theme.knobOff,
+		}
+		if animate then
+			UI.tween(fill, { BackgroundTransparency = if on then 0 else 1 })
+			UI.tween(knob, goal)
+		else
+			fill.BackgroundTransparency = if on then 0 else 1
+			knob.Position = goal.Position
+			knob.BackgroundColor3 = goal.BackgroundColor3
+		end
+	end
+	UI.paint(row, function()
+		render(false)
+	end)
+
 	local element = {}
 	function element.set(value, silent)
 		value = value == true
 		Library.flags[flag] = value
-		UI.tween(fill, { BackgroundTransparency = if value then 0 else 1 })
-		UI.tween(knob, { Position = UDim2.fromOffset(if value then 21 else 3, 3), BackgroundColor3 = if value then WHITE else Theme.knobOff })
+		render(true)
 		if not silent then
 			Library.fire(spec.callback, value)
 		end
@@ -593,82 +904,55 @@ end
 -- spec: title, description, min, max, step, default, suffix, callback(value)
 function Section:addSlider(flag, spec)
 	local row = self:row(spec)
-	local step = spec.step or 1
-	local decimals = UI.decimals(step)
-	local holder = UI.frame(row, { Name = "Slider", Size = UDim2.fromOffset(140, 26), LayoutOrder = 2 })
-	UI.list(holder, Enum.FillDirection.Horizontal, 8, Enum.VerticalAlignment.Center)
-	local track = UI.button(holder, { Name = "Track", Size = UDim2.new(1, -60, 0, 18), LayoutOrder = 1 })
-	local bar = UI.frame(track, {
-		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.fromScale(0, 0.5),
-		Size = UDim2.new(1, 0, 0, 4),
-		BackgroundColor3 = WHITE,
-		BackgroundTransparency = 0.88,
-	})
-	UI.corner(bar)
-	local fill = UI.frame(bar, { Size = UDim2.fromScale(0, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 0 })
-	UI.corner(fill)
-	UI.gradient(fill)
-	local knob = UI.frame(track, {
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0, 0.5),
-		Size = UDim2.fromOffset(13, 13),
-		BackgroundColor3 = WHITE,
-		BackgroundTransparency = 0,
-		ZIndex = 2,
-	})
-	UI.corner(knob)
-	UI.accent(UI.new("UIStroke", { Thickness = 3, Transparency = 0.6 }, knob), "Color")
-	local box = UI.textbox(holder, { Name = "Value", Size = UDim2.fromOffset(52, 26), LayoutOrder = 2 })
-	box.TextXAlignment = Enum.TextXAlignment.Center
-	box:FindFirstChildOfClass("UIPadding"):Destroy()
 	local element = {}
+	local holder, show = UI.slider(row, spec, 140, function(value)
+		element.set(value)
+	end)
+	holder.LayoutOrder = 2
 	function element.set(value, silent)
-		value = tonumber(value) or spec.min
-		value = math.clamp(spec.min + math.round((value - spec.min) / step) * step, spec.min, spec.max)
-		local text = string.format(`%.{decimals}f`, value)
-		value = tonumber(text)
-		local alpha = (value - spec.min) / (spec.max - spec.min)
+		value = show(value)
 		Library.flags[flag] = value
-		fill.Size = UDim2.fromScale(alpha, 1)
-		knob.Position = UDim2.fromScale(alpha, 0.5)
-		box.Text = text .. (spec.suffix or "")
 		if not silent then
 			Library.fire(spec.callback, value)
 		end
 	end
-	UI.draggable(track, function(point)
-		local alpha = math.clamp((point.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
-		local value = spec.min + alpha * (spec.max - spec.min)
-		if math.abs(value - Library.flags[flag]) >= step / 2 then
-			element.set(value)
-		end
-	end)
-	box.Focused:Connect(function()
-		box.Text = tostring(Library.flags[flag])
-	end)
-	box.FocusLost:Connect(function()
-		element.set(string.match(box.Text, "[-%d%.]+"))
-	end)
 	return Library.register(flag, element, spec.default)
 end
 
 -- spec: title, description, values (array or function returning one), default, multi, callback(value),
--- icons (optional: value -> image asset shown next to that option)
-function Section:addDropdown(flag, spec)
-	local row = self:row(spec)
+-- icons (optional: value -> image shown next to that option and in the closed dropdown; an icon key,
+-- a bare asset id or an rbxassetid)
+-- The closed dropdown: field with an optional image, a caption and a chevron. Returns button, picture, caption.
+function Section:picker(row)
 	local button = UI.button(row, { Name = "Dropdown", Size = UDim2.fromOffset(CONTROL_WIDTH, 28), LayoutOrder = 2 })
 	UI.field(button)
-	UI.padding(button, 10, 8)
-	local caption = UI.text(button, "", 12, Theme.text, UI.regular, { Size = UDim2.new(1, -20, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd })
-	UI.icon(button, "chevron-down", 14, Theme.sub, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.fromScale(1, 0.5) })
+	UI.padding(button, 8, 8)
+	UI.list(button, Enum.FillDirection.Horizontal, 6, Enum.VerticalAlignment.Center)
+	local picture = UI.icon(button, "", 18, WHITE, { Name = "Image", Visible = false, LayoutOrder = 1, ScaleType = Enum.ScaleType.Fit })
+	local caption = UI.text(button, "", 12, "text", "regular", { Size = UDim2.fromScale(0, 1), TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 2 })
+	UI.fill(caption)
+	UI.icon(button, "chevron-down", 14, "sub", { LayoutOrder = 3 })
+	return button, picture, caption
+end
+
+function Section:addDropdown(flag, spec)
+	local row = self:row(spec)
+	local button, picture, caption = self:picker(row)
 	local element = {}
 	function element.set(value, silent)
+		local shown
 		if spec.multi then
 			value = table.clone(value or {})
 			caption.Text = if #value == 0 then "None" elseif #value == 1 then tostring(value[1]) else `{#value} selected`
+			shown = if #value == 1 then value[1] else nil
 		else
 			caption.Text = if value == nil then "None" else tostring(value)
+			shown = value
+		end
+		local image = spec.icons and shown ~= nil and spec.icons[shown]
+		picture.Visible = image ~= nil and image ~= false
+		if picture.Visible then
+			picture.Image = UI.image(image)
 		end
 		Library.flags[flag] = value
 		if not silent then
@@ -683,27 +967,62 @@ function Section:addDropdown(flag, spec)
 	return Library.register(flag, element, spec.default)
 end
 
+-- A dropdown that opens as a tree, like Dex's explorer: branches fold, leaves are picked.
+-- spec: title, description, nodes (array or function returning one), default, callback(value),
+-- slider (optional: min, max, step, suffix, default) shown on every picked leaf.
+-- node: { text, icon, children } for a branch, { text, icon, value } for a leaf; icon is an icon key,
+-- a bare asset id or an rbxassetid. The value is { [leaf value] = true }, or = its slider value.
+function Section:addTree(flag, spec)
+	local row = self:row(spec)
+	local button, _, caption = self:picker(row)
+	local element = { open = {} } -- branch path -> unfolded, kept between openings
+	function element.set(value, silent)
+		value = table.clone(value or {})
+		local count = 0
+		for _ in value do
+			count += 1
+		end
+		caption.Text = if count == 0 then "None" else `{count} selected`
+		Library.flags[flag] = value
+		if not silent then
+			Library.fire(spec.callback, value)
+		end
+	end
+	button.Activated:Connect(function()
+		self.tab.window:togglePopover(button, TREE_WIDTH, function(popover)
+			self.tab.window:buildTree(popover, flag, spec, element)
+		end)
+	end)
+	return Library.register(flag, element, spec.default)
+end
+
 -- spec: title, description, icon, variant ("primary" | "danger"), callback()
 function Section:addButton(spec)
 	local primary = spec.variant == "primary"
 	local row, title, stroke = self:row(spec, not primary)
-	local glyph = UI.icon(row, spec.icon or "arrow-up-right", 16, Theme.dim, { LayoutOrder = 2 })
+	local glyph = UI.icon(row, spec.icon or "arrow-up-right", 16, "dim", { LayoutOrder = 2 })
 	if primary then
-		row.BackgroundColor3 = rgb(225, 225, 225)
-		row.BackgroundTransparency = 0
 		UI.gradient(row)
-		stroke.Transparency = 0.7
-		title.TextColor3 = WHITE
-		glyph.ImageColor3 = WHITE
+		local resting = rgb(225, 225, 225)
+		UI.paint(row, function()
+			row.BackgroundColor3 = resting
+			row.BackgroundTransparency = 0
+			stroke.Transparency = 0.7
+			title.TextColor3 = Theme.onAccent
+			title.FontFace = UI.font("semibold")
+			UI.tint(glyph, Theme.onAccent)
+		end)
 		row.MouseEnter:Connect(function()
 			UI.tween(row, { BackgroundColor3 = WHITE })
 		end)
 		row.MouseLeave:Connect(function()
-			UI.tween(row, { BackgroundColor3 = rgb(225, 225, 225) })
+			UI.tween(row, { BackgroundColor3 = resting })
 		end)
 	elseif spec.variant == "danger" then
-		title.TextColor3 = Theme.danger
-		glyph.ImageColor3 = Theme.danger
+		UI.paint(row, function()
+			title.TextColor3 = Theme.danger
+			UI.tint(glyph, Theme.danger)
+		end)
 	end
 	row.Activated:Connect(function()
 		Library.fire(spec.callback)
@@ -749,18 +1068,25 @@ function Section:addKeybind(flag, spec)
 	local stroke = UI.field(button)
 	UI.padding(button, 10)
 	UI.list(button, Enum.FillDirection.Horizontal, 0, Enum.VerticalAlignment.Center, Enum.HorizontalAlignment.Center)
-	local caption = UI.text(button, "", 11, Theme.sub, UI.semibold, { Size = UDim2.fromScale(0, 1), AutomaticSize = Enum.AutomaticSize.X })
-	local element = {}
-	local function paint(listening)
+	local caption = UI.text(button, "", 11, "sub", "semibold", { Size = UDim2.fromScale(0, 1), AutomaticSize = Enum.AutomaticSize.X })
+	local listening = false
+	local function paint()
 		local key = Library.flags[flag]
 		caption.Text = if listening then "Press a key" elseif key then KEY_NAMES[key] or key else "None"
 		caption.TextColor3 = if listening then Library.accent else Theme.sub
-		stroke.Color = if listening then Library.accent else WHITE
-		stroke.Transparency = if listening then 0.3 else Theme.lineTransparency
+		if listening then
+			stroke.Color = Library.accent
+			stroke.Transparency = 0.3
+		else
+			UI.setStroke(stroke, Theme.fieldStroke)
+		end
 	end
+	UI.paint(row, paint)
+	local element = {}
 	function element.set(value, silent)
 		Library.flags[flag] = value or false
-		paint(false)
+		listening = false
+		paint()
 		if not silent then
 			Library.fire(spec.callback, value or false)
 		end
@@ -770,7 +1096,8 @@ function Section:addKeybind(flag, spec)
 			return
 		end
 		Library.capturing = true
-		paint(true)
+		listening = true
+		paint()
 		local connection
 		connection = userInputService.InputBegan:Connect(function(input)
 			if input.UserInputType ~= Enum.UserInputType.Keyboard then
@@ -782,7 +1109,8 @@ function Section:addKeybind(flag, spec)
 				Library.capturing = false
 			end)
 			if input.KeyCode == Enum.KeyCode.Escape then
-				paint(false)
+				listening = false
+				paint()
 			elseif input.KeyCode == Enum.KeyCode.Backspace then
 				element.set(false)
 			else
@@ -820,8 +1148,10 @@ end
 -- spec: title, content
 function Section:addParagraph(spec)
 	local row, title, stroke, content = self:row({ title = spec.title, description = spec.content })
-	row.BackgroundTransparency = 1
-	stroke.Transparency = 0.88
+	UI.paint(row, function()
+		UI.setFill(row, Theme.paragraph)
+		UI.setStroke(stroke, Theme.paragraphStroke)
+	end)
 	return {
 		row = row,
 		setTitle = function(text)
@@ -841,37 +1171,77 @@ function Section:addCustom(spec, build)
 end
 
 -- Sections go to the shorter column; in compact mode they stack in creation order.
+-- The header folds the section.
 function Tab:addSection(title)
+	UI.pace()
 	local column = if self.weights[1] <= self.weights[2] then 1 else 2
 	self.weights[column] += 1.2
-	local section = setmetatable({ tab = self, title = title, column = column, count = 0, order = #self.sections + 1 }, Section)
-	section.frame = UI.frame(self.columns[column], {
+	local section = setmetatable({ tab = self, title = title, column = column, count = 0, order = #self.sections + 1, collapsed = false }, Section)
+	local frame = UI.frame(self.columns[column], {
 		Name = title,
 		Size = UDim2.fromScale(1, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundColor3 = WHITE,
-		BackgroundTransparency = Theme.panelTransparency,
 		LayoutOrder = section.order,
 	})
-	UI.corner(section.frame, 9)
-	UI.stroke(section.frame)
-	UI.padding(section.frame, 6, 6, 6, 6)
-	UI.list(section.frame, Enum.FillDirection.Vertical, 5)
-	local header = UI.text(section.frame, title, 13, Theme.text, UI.bold, { Name = "Header", Size = UDim2.new(1, 0, 0, 26), LayoutOrder = 0 })
+	section.frame = frame
+	local corner = UI.corner(frame, 9)
+	local stroke = UI.stroke(frame)
+	UI.padding(frame, 6, 6, 6, 6)
+	UI.list(frame, Enum.FillDirection.Vertical, 4)
+
+	local header = UI.button(frame, { Name = "Header", Size = UDim2.new(1, 0, 0, 26), LayoutOrder = 0 })
 	UI.padding(header, 7, 7, 0, 2)
+	UI.list(header, Enum.FillDirection.Horizontal, 6, Enum.VerticalAlignment.Center)
+	local chevron = UI.icon(header, "chevron-down", 14, "dim", { LayoutOrder = 2 })
+	local label = UI.text(header, title, 13, "text", "bold", { Size = UDim2.fromScale(0, 1), LayoutOrder = 1 })
+	UI.fill(label)
+
+	section.body = UI.frame(frame, { Name = "Rows", Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 1 })
+	UI.list(section.body, Enum.FillDirection.Vertical, 5)
+
+	UI.paint(frame, function()
+		UI.setFill(frame, Theme.panel)
+		corner.CornerRadius = UDim.new(0, Theme.radius.panel)
+		UI.setStroke(stroke, Theme.panelStroke)
+	end)
+	header.Activated:Connect(function()
+		section.collapsed = not section.collapsed
+		section.body.Visible = not section.collapsed
+		UI.tween(chevron, { Rotation = if section.collapsed then -90 else 0 })
+	end)
+
 	table.insert(self.sections, section)
 	if self.window.compact then
-		section.frame.Parent = self.columns[1]
+		frame.Parent = self.columns[1]
 	end
 	return section
 end
 
 function Tab:arrange(compact)
+	local gap = Theme.gap
 	self.columns[2].Visible = not compact
-	self.columns[1].Size = if compact then UDim2.fromScale(1, 0) else UDim2.new(0.5, -4, 0, 0)
+	self.columns[1].Size = if compact then UDim2.fromScale(1, 0) else UDim2.new(0.5, -gap / 2, 0, 0)
+	self.columns[2].Size = UDim2.new(0.5, -gap / 2, 0, 0)
 	for _, section in self.sections do
 		section.frame.Parent = if compact then self.columns[1] else self.columns[section.column]
 	end
+end
+
+-- Sidebar button for this tab.
+function Tab:render()
+	local window = self.window
+	local on = window.current == self
+	local compact = window.compact
+	local button = self.button
+	button.Visible = not (self.group and self.group.collapsed)
+	self.corner.CornerRadius = UDim.new(0, Theme.radius.tab)
+	self.active.Visible = on
+	self.stroke.Transparency = if on then Theme.line[2] else 1
+	self.glyph.AnchorPoint = Vector2.new(if compact then 0.5 else 0, 0.5)
+	self.glyph.Position = if compact then UDim2.fromScale(0.5, 0.5) else UDim2.new(0, 10, 0.5, 0)
+	self.label.Visible = not compact
+	self.label.TextColor3 = if on then Theme.text else Theme.sub
+	UI.tint(self.glyph, if on then Library.accent else Theme.sub)
 end
 
 -- The hub logo, downloaded once from this repository into HidraHub/logo.png and shown through
@@ -903,7 +1273,16 @@ end
 -- config (folder name under HidraHub/ for this hub's profiles and auto save, optional)
 function Library.createWindow(spec)
 	local guiParent = if typeof(gethui) == "function" then gethui() else localPlayer:WaitForChild("PlayerGui")
-	local self = setmetatable({ tabs = {}, groupHeaders = {}, visible = true, order = 0, toastCount = 0, toastList = {} }, Window)
+	local self = setmetatable({
+		spec = spec,
+		tabs = {},
+		groups = {},
+		visible = true,
+		order = 0,
+		toastCount = 0,
+		toastList = {},
+		size = Theme.size,
+	}, Window)
 	Library.window = self
 	if spec.logo == nil then
 		spec.logo = Library.defaultLogo()
@@ -924,13 +1303,18 @@ function Library.createWindow(spec)
 		Name = "Window",
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(WINDOW_SIZE.X, WINDOW_SIZE.Y),
-		BackgroundColor3 = Theme.window,
-		BackgroundTransparency = Theme.windowTransparency,
+		Size = UDim2.fromOffset(self.size.X, self.size.Y),
+		BackgroundTransparency = 0,
 		Active = true,
 	})
-	UI.corner(self.root, 12)
-	UI.stroke(self.root, Theme.lineStrongTransparency)
+	local rootCorner = UI.corner(self.root, 12)
+	local rootStroke = UI.stroke(self.root)
+	UI.paint(self.root, function()
+		self.root.BackgroundColor3 = Theme.window
+		self.root.BackgroundTransparency = 1 - (Library.flags.__opacity or Theme.opacity) / 100
+		rootCorner.CornerRadius = UDim.new(0, Theme.radius.window)
+		UI.setStroke(rootStroke, Theme.lineStrong)
+	end)
 	self.scale = UI.new("UIScale", {}, self.root)
 
 	self:buildTitlebar(spec)
@@ -968,7 +1352,7 @@ function Library.createWindow(spec)
 	Library.connect(self.gui:GetPropertyChangedSignal("AbsoluteSize"), function()
 		self:fit()
 	end)
-	self:fit()
+	self:fit(true)
 	return self
 end
 
@@ -976,7 +1360,8 @@ function Window:logo(parent, image, size)
 	if image then
 		return UI.new("ImageLabel", { Name = "Logo", BackgroundTransparency = 1, Image = image, ScaleType = Enum.ScaleType.Fit, Size = UDim2.fromOffset(size, size) }, parent)
 	end
-	return UI.accent(UI.icon(parent, "layers", size - 6, WHITE, { Name = "Logo" }), "ImageColor3")
+	local icon = UI.icon(parent, "layers", size - 6, WHITE, { Name = "Logo", ScaleType = Enum.ScaleType.Fit })
+	return UI.accent(icon, UI.tintProperty(icon))
 end
 
 -- Bar shown at the top centre while the window is minimized. Clicking anywhere on it reopens.
@@ -987,14 +1372,18 @@ function Window:buildLauncher(spec)
 		Position = LAUNCHER_HIDDEN,
 		Size = UDim2.fromOffset(0, 46),
 		AutomaticSize = Enum.AutomaticSize.X,
-		BackgroundColor3 = Theme.window,
 		BackgroundTransparency = 0.08,
 		Visible = false,
 		ZIndex = 40,
 	})
 	self.launcher = launcher
-	UI.corner(launcher, 12)
-	local stroke = UI.stroke(launcher, Theme.lineStrongTransparency)
+	local corner = UI.corner(launcher, 12)
+	local stroke = UI.stroke(launcher)
+	UI.paint(launcher, function()
+		launcher.BackgroundColor3 = Theme.window
+		corner.CornerRadius = UDim.new(0, Theme.radius.window)
+		UI.setStroke(stroke, Theme.lineStrong)
+	end)
 
 	-- Accent glow along the bottom edge, fading out at both ends.
 	local glow = UI.frame(launcher, { Name = "Glow", AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.fromScale(0.5, 1), Size = UDim2.new(0.7, 0, 0, 2), BackgroundColor3 = WHITE, BackgroundTransparency = 0 })
@@ -1009,32 +1398,35 @@ function Window:buildLauncher(spec)
 	logo.LayoutOrder = 1
 	local text = UI.frame(content, { Name = "Text", Size = UDim2.fromOffset(0, 30), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
 	UI.list(text, Enum.FillDirection.Vertical, 1, Enum.VerticalAlignment.Center)
-	UI.text(text, spec.title, 13, Theme.text, UI.bold, { Size = UDim2.fromOffset(0, 15), AutomaticSize = Enum.AutomaticSize.X })
-	UI.text(text, spec.subtitle or "Minimized", 10, Theme.sub, UI.regular, { Size = UDim2.fromOffset(0, 12), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
+	UI.text(text, spec.title, 13, "text", "bold", { Size = UDim2.fromOffset(0, 15), AutomaticSize = Enum.AutomaticSize.X })
+	UI.text(text, spec.subtitle or "Minimized", 10, "sub", "regular", { Size = UDim2.fromOffset(0, 12), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
 
-	UI.frame(content, { Name = "Divider", Size = UDim2.fromOffset(1, 22), BackgroundColor3 = WHITE, BackgroundTransparency = Theme.lineTransparency, LayoutOrder = 3 })
+	local divider = UI.frame(content, { Name = "Divider", Size = UDim2.fromOffset(1, 22), BackgroundTransparency = 0, LayoutOrder = 3 })
+	UI.paint(divider, function()
+		UI.setFill(divider, Theme.line)
+	end)
 
 	local keyChip = UI.frame(content, { Name = "Key", Size = UDim2.fromOffset(0, 22), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 4 })
 	UI.field(keyChip)
 	UI.padding(keyChip, 8)
 	UI.list(keyChip, Enum.FillDirection.Horizontal, 5, Enum.VerticalAlignment.Center)
-	UI.icon(keyChip, "keyboard", 12, Theme.dim, { LayoutOrder = 1 })
-	self.launcherKey = UI.text(keyChip, "", 11, Theme.sub, UI.semibold, { Size = UDim2.fromOffset(0, 22), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
+	UI.icon(keyChip, "keyboard", 12, "dim", { LayoutOrder = 1 })
+	self.launcherKey = UI.text(keyChip, "", 11, "sub", "semibold", { Size = UDim2.fromOffset(0, 22), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
 
 	local open = UI.frame(content, { Name = "Open", Size = UDim2.fromOffset(0, 30), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = WHITE, BackgroundTransparency = 0, LayoutOrder = 5 })
 	UI.corner(open, 8)
 	UI.gradient(open)
 	UI.padding(open, 12, 12)
 	UI.list(open, Enum.FillDirection.Horizontal, 6, Enum.VerticalAlignment.Center)
-	UI.text(open, "Open", 12, WHITE, UI.semibold, { Size = UDim2.fromOffset(0, 30), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 1 })
-	UI.icon(open, "chevron-down", 14, WHITE, { LayoutOrder = 2 })
+	UI.text(open, "Open", 12, "onAccent", "semibold", { Size = UDim2.fromOffset(0, 30), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 1 })
+	UI.icon(open, "chevron-down", 14, "onAccent", { LayoutOrder = 2 })
 
 	launcher.MouseEnter:Connect(function()
 		UI.tween(stroke, { Transparency = 0.6 })
 		UI.tween(launcher, { BackgroundTransparency = 0 })
 	end)
 	launcher.MouseLeave:Connect(function()
-		UI.tween(stroke, { Transparency = Theme.lineStrongTransparency })
+		UI.tween(stroke, { Transparency = Theme.lineStrong[2] })
 		UI.tween(launcher, { BackgroundTransparency = 0.08 })
 	end)
 	launcher.Activated:Connect(function()
@@ -1042,7 +1434,8 @@ function Window:buildLauncher(spec)
 	end)
 end
 
--- Always-on strip of live values at the top centre. Library.addStat adds more from a hub.
+-- Live values: a floating strip at the top centre.
+-- Library.addStat adds more from a hub.
 function Window:buildStats()
 	local strip = UI.frame(self.gui, {
 		Name = "Stats",
@@ -1050,16 +1443,16 @@ function Window:buildStats()
 		Position = STATS_OPEN,
 		Size = UDim2.fromOffset(0, 26),
 		AutomaticSize = Enum.AutomaticSize.X,
-		BackgroundColor3 = Theme.window,
 		BackgroundTransparency = 0.08,
 		ZIndex = 40,
+		LayoutOrder = 4,
 	})
 	self.stats = strip
 	self.statRows = {}
-	UI.corner(strip, 8)
-	UI.stroke(strip, Theme.lineStrongTransparency)
-	UI.padding(strip, 10)
-	UI.list(strip, Enum.FillDirection.Horizontal, 12, Enum.VerticalAlignment.Center)
+	self.statsCorner = UI.corner(strip, 8)
+	self.statsStroke = UI.stroke(strip)
+	self.statsPadding = UI.padding(strip, 10)
+	self.statsList = UI.list(strip, Enum.FillDirection.Horizontal, 12, Enum.VerticalAlignment.Center)
 
 	-- Frames counted between refreshes.
 	local frames = 0
@@ -1095,6 +1488,22 @@ function Window:buildStats()
 	end)
 end
 
+-- The stats strip floats at the top centre, above the window or under the minimized bar.
+function Window:placeStats()
+	local strip = self.stats
+	if not strip then
+		return
+	end
+	strip.Visible = Library.flags.__stats ~= false
+	strip.BackgroundColor3 = Theme.window
+	strip.Position = if self.visible then STATS_OPEN else STATS_MINIMIZED
+	self.statsCorner.CornerRadius = UDim.new(0, math.min(Theme.radius.window, 8))
+	UI.setStroke(self.statsStroke, Theme.lineStrong)
+	for _, stat in self.statRows do
+		stat.paint()
+	end
+end
+
 -- name: the label; read() returns the value text and optionally its colour. Runs every STATS_INTERVAL.
 function Library.addStat(name, read)
 	local window = Library.window
@@ -1102,11 +1511,19 @@ function Library.addStat(name, read)
 	if not strip then
 		return
 	end
-	local row = UI.frame(strip, { Name = name, Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = #window.statRows + 1 })
+	local row = UI.frame(strip, { Name = name, Size = UDim2.fromScale(0, 1), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = #window.statRows + 1 })
 	UI.list(row, Enum.FillDirection.Horizontal, 5, Enum.VerticalAlignment.Center)
-	UI.text(row, string.upper(name), 10, Theme.dim, UI.semibold, { Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 1 })
-	local value = UI.text(row, "", 11, Theme.text, UI.bold, { Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
-	table.insert(window.statRows, { read = read, value = value })
+	local label = UI.text(row, name, 10, "dim", "semibold", { Size = UDim2.fromScale(0, 1), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 1 })
+	local value = UI.text(row, "", 11, "text", "bold", { Size = UDim2.fromScale(0, 1), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
+	local stat = { read = read, value = value }
+	function stat.paint()
+		label.Text = string.upper(name)
+		label.FontFace = UI.font("semibold")
+		label.TextColor3 = Theme.dim
+		value.FontFace = UI.font("bold")
+	end
+	stat.paint()
+	table.insert(window.statRows, stat)
 	window:refreshStats()
 end
 
@@ -1121,18 +1538,25 @@ function Window:refreshStats()
 	end
 end
 
+-- 30px rounded titlebar button; danger tints it red on hover.
 function Window:iconButton(parent, name, order, callback, danger)
 	local button = UI.button(parent, { Name = name, Size = UDim2.fromOffset(30, 30), LayoutOrder = order })
 	UI.corner(button, 7)
-	local glyph = UI.icon(button, name, 16, Theme.sub, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) })
+	local glyph = UI.icon(button, name, 16, "sub", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) })
 	button.MouseEnter:Connect(function()
-		button.BackgroundColor3 = if danger then Theme.danger else WHITE
-		UI.tween(button, { BackgroundTransparency = if danger then 0.85 else Theme.rowHoverTransparency })
-		glyph.ImageColor3 = if danger then Theme.danger else Theme.text
+		if danger then
+			button.BackgroundColor3 = Theme.danger
+			UI.tween(button, { BackgroundTransparency = 0.85 })
+			UI.tint(glyph, Theme.danger)
+		else
+			button.BackgroundColor3 = WHITE
+			UI.tween(button, { BackgroundTransparency = Theme.rowHover[2] })
+			UI.tint(glyph, Theme.text)
+		end
 	end)
 	button.MouseLeave:Connect(function()
 		UI.tween(button, { BackgroundTransparency = 1 })
-		glyph.ImageColor3 = Theme.sub
+		UI.tint(glyph, Theme.sub)
 	end)
 	button.Activated:Connect(callback)
 	return button
@@ -1140,25 +1564,21 @@ end
 
 function Window:buildTitlebar(spec)
 	local bar = UI.frame(self.root, { Name = "Titlebar", Size = UDim2.new(1, 0, 0, 48), Active = true })
-	UI.padding(bar, 16, 8)
-	UI.list(bar, Enum.FillDirection.Horizontal, 10, Enum.VerticalAlignment.Center)
+	self.titlebar = bar
 
-	self.brand = UI.frame(bar, { Name = "Brand", Size = UDim2.fromOffset(178, 36), LayoutOrder = 1 })
-	UI.list(self.brand, Enum.FillDirection.Horizontal, 10, Enum.VerticalAlignment.Center)
-	self:logo(self.brand, spec.logo, 30)
-	self.brandText = UI.frame(self.brand, { Name = "Text", Size = UDim2.fromOffset(136, 32), LayoutOrder = 2 })
+	self.brandLogo = self:logo(bar, spec.logo, 30)
+	self.brandLogo.Position = UDim2.fromOffset(16, 9)
+	self.brandText = UI.frame(bar, { Name = "Text", Position = UDim2.fromOffset(56, 8), Size = UDim2.fromOffset(136, 32) })
 	UI.list(self.brandText, Enum.FillDirection.Vertical, 1, Enum.VerticalAlignment.Center)
-	UI.text(self.brandText, spec.title, 14, Theme.text, UI.bold, { Size = UDim2.new(1, 0, 0, 17), TextTruncate = Enum.TextTruncate.AtEnd })
-	UI.text(self.brandText, spec.subtitle or "", 11, Theme.sub, UI.regular, { Size = UDim2.new(1, 0, 0, 13), TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 2 })
+	UI.text(self.brandText, spec.title, 14, "text", "bold", { Size = UDim2.new(1, 0, 0, 17), TextTruncate = Enum.TextTruncate.AtEnd })
+	UI.text(self.brandText, spec.subtitle or "", 11, "sub", "regular", { Size = UDim2.new(1, 0, 0, 13), TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 2 })
+	self.pageTitle = UI.text(bar, "", 14, "text", "bold", { Name = "PageTitle", TextTruncate = Enum.TextTruncate.AtEnd })
 
-	self.pageTitle = UI.text(bar, "", 14, Theme.text, UI.bold, { Name = "PageTitle", Size = UDim2.fromOffset(0, 20), TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 2 })
-	UI.fill(self.pageTitle)
-
-	self.searchFrame = UI.frame(bar, { Name = "Search", Size = UDim2.fromOffset(230, 30), LayoutOrder = 3 })
+	self.searchFrame = UI.frame(bar, { Name = "Search", Size = UDim2.fromOffset(230, 30) })
 	UI.field(self.searchFrame)
 	UI.padding(self.searchFrame, 10)
 	UI.list(self.searchFrame, Enum.FillDirection.Horizontal, 7, Enum.VerticalAlignment.Center)
-	UI.icon(self.searchFrame, "search", 14, Theme.dim, { LayoutOrder = 1 })
+	UI.icon(self.searchFrame, "search", 14, "dim", { LayoutOrder = 1 })
 	self.searchBox = UI.new("TextBox", {
 		Name = "Query",
 		Size = UDim2.fromScale(0, 1),
@@ -1166,13 +1586,15 @@ function Window:buildTitlebar(spec)
 		Text = "",
 		PlaceholderText = "Search features",
 		ClearTextOnFocus = false,
-		FontFace = UI.regular,
 		TextSize = 12,
-		TextColor3 = Theme.text,
-		PlaceholderColor3 = Theme.dim,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		LayoutOrder = 2,
 	}, self.searchFrame)
+	UI.paint(self.searchBox, function()
+		self.searchBox.FontFace = UI.font("regular")
+		self.searchBox.TextColor3 = Theme.text
+		self.searchBox.PlaceholderColor3 = Theme.dim
+	end)
 	UI.fill(self.searchBox)
 	self.searchBox:GetPropertyChangedSignal("Text"):Connect(function()
 		self:search(self.searchBox.Text)
@@ -1183,10 +1605,12 @@ function Window:buildTitlebar(spec)
 		end
 	end)
 
-	self:iconButton(bar, "minus", 4, function()
+	self.windowButtons = UI.frame(bar, { Name = "Buttons", AnchorPoint = Vector2.new(1, 0), Size = UDim2.fromScale(0, 1), AutomaticSize = Enum.AutomaticSize.X })
+	UI.list(self.windowButtons, Enum.FillDirection.Horizontal, 10, Enum.VerticalAlignment.Center, Enum.HorizontalAlignment.Right)
+	self:iconButton(self.windowButtons, "minus", 2, function()
 		self:setVisible(false)
 	end)
-	self:iconButton(bar, "x", 5, function()
+	self:iconButton(self.windowButtons, "x", 3, function()
 		self:dialog({
 			title = "Close hub?",
 			content = "Reopen it with the launcher button or the menu key.",
@@ -1210,30 +1634,28 @@ function Window:buildTitlebar(spec)
 end
 
 function Window:buildSidebar()
-	self.sidebar = UI.frame(self.root, {
-		Name = "Sidebar",
-		Position = UDim2.fromOffset(8, 48),
-		Size = UDim2.new(0, SIDEBAR_WIDTH, 1, -56),
-		BackgroundColor3 = WHITE,
-		BackgroundTransparency = Theme.panelTransparency,
-	})
-	UI.corner(self.sidebar, 9)
-	UI.stroke(self.sidebar)
+	local sidebar = UI.frame(self.root, { Name = "Sidebar", BackgroundTransparency = 0 })
+	self.sidebar = sidebar
+	self.sidebarCorner = UI.corner(sidebar, 9)
+	self.sidebarStroke = UI.stroke(sidebar)
+
 	self.tabList = UI.new("ScrollingFrame", {
 		Name = "Tabs",
-		Size = UDim2.new(1, 0, 1, -52),
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		ScrollBarThickness = 0,
 		AutomaticCanvasSize = Enum.AutomaticSize.Y,
 		CanvasSize = UDim2.new(),
 		ScrollingDirection = Enum.ScrollingDirection.Y,
-	}, self.sidebar)
+	}, sidebar)
 	UI.padding(self.tabList, 6, 6, 4, 6)
 	UI.list(self.tabList, Enum.FillDirection.Vertical, 2)
 
-	local footer = UI.frame(self.sidebar, { Name = "Profile", AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 52) })
-	UI.frame(footer, { Name = "Divider", Position = UDim2.fromOffset(6, 0), Size = UDim2.new(1, -12, 0, 1), BackgroundColor3 = WHITE, BackgroundTransparency = Theme.lineTransparency })
+	local footer = UI.frame(sidebar, { Name = "Profile", AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 52) })
+	local divider = UI.frame(footer, { Name = "Divider", Position = UDim2.fromOffset(6, 0), Size = UDim2.new(1, -12, 0, 1), BackgroundTransparency = 0 })
+	UI.paint(divider, function()
+		UI.setFill(divider, Theme.line)
+	end)
 	local content = UI.frame(footer, { Name = "Content", Size = UDim2.fromScale(1, 1) })
 	UI.padding(content, 12, 8, 1, 0)
 	self.footerLayout = UI.list(content, Enum.FillDirection.Horizontal, 9, Enum.VerticalAlignment.Center)
@@ -1247,73 +1669,139 @@ function Window:buildSidebar()
 	UI.corner(avatar, 9)
 	self.footerText = UI.frame(content, { Name = "Text", Size = UDim2.new(1, -41, 0, 30), LayoutOrder = 2 })
 	UI.list(self.footerText, Enum.FillDirection.Vertical, 1, Enum.VerticalAlignment.Center)
-	UI.text(self.footerText, localPlayer.DisplayName, 12, Theme.text, UI.semibold, { Size = UDim2.new(1, 0, 0, 15), TextTruncate = Enum.TextTruncate.AtEnd })
-	UI.text(self.footerText, `@{localPlayer.Name}`, 11, Theme.sub, UI.regular, { Size = UDim2.new(1, 0, 0, 13), TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 2 })
+	UI.text(self.footerText, localPlayer.DisplayName, 12, "text", "semibold", { Size = UDim2.new(1, 0, 0, 15), TextTruncate = Enum.TextTruncate.AtEnd })
+	UI.text(self.footerText, `@{localPlayer.Name}`, 11, "sub", "regular", { Size = UDim2.new(1, 0, 0, 13), TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 2 })
 end
 
--- Scales the window to the screen and switches to the compact layout on narrow screens.
-function Window:fit()
+-- Scales the window to the screen, switches to the compact layout on narrow screens and lays it out.
+-- force re-runs the layout even when nothing about the screen changed.
+function Window:fit(force)
 	local screen = self.gui.AbsoluteSize
 	if screen.X == 0 then
 		return
 	end
 	local compact = screen.X < COMPACT_BELOW
-	local scale = if compact then 1 else math.clamp(math.min((screen.X - 24) / WINDOW_SIZE.X, (screen.Y - 24) / WINDOW_SIZE.Y), 0.5, 1)
+	local design = Theme.size
+	local scale = if compact then 1 else math.clamp(math.min((screen.X - 24) / design.X, (screen.Y - 24) / design.Y), 0.5, 1)
 	self.scale.Scale = scale
 	self.layerScale.Scale = scale
 	self.toastScale.Scale = scale
-	self.root.Size = if compact then UDim2.fromOffset(screen.X - 16, screen.Y - 16) else UDim2.fromOffset(WINDOW_SIZE.X, WINDOW_SIZE.Y)
-	if compact == self.compact then
-		return
+	self.size = if compact then Vector2.new(screen.X - 16, screen.Y - 16) else design
+	self.root.Size = UDim2.fromOffset(self.size.X, self.size.Y)
+	if compact ~= self.compact then
+		self.compact = compact
+		self:closePopover()
+		force = true
 	end
-	self.compact = compact
-	self:closePopover()
-	local sidebarWidth = if compact then COMPACT_SIDEBAR_WIDTH else SIDEBAR_WIDTH
-	self.sidebar.Size = UDim2.new(0, sidebarWidth, 1, -56)
-	self.pages.Position = UDim2.fromOffset(sidebarWidth + 16, 48)
-	self.pages.Size = UDim2.new(1, -(sidebarWidth + 24), 1, -56)
+	if force then
+		for _, tab in self.tabs do
+			tab:arrange(compact)
+		end
+	end
+	self:layout()
+end
+
+-- Places every part of the window for the current size.
+function Window:layout()
+	local width, height = self.size.X, self.size.Y
+	local compact = self.compact
+
 	self.brandText.Visible = not compact
-	self.brand.Size = UDim2.fromOffset(if compact then 30 else 178, 36)
 	self.pageTitle.Visible = not compact
+	self.windowButtons.Position = UDim2.new(1, -8, 0, 0)
+	local buttonsWidth = 2 * 30 + 10
+	local searchWidth = if compact then math.max(120, width - 46 - 8 - buttonsWidth - 20) else 230
+	local searchX = width - 8 - buttonsWidth - 10 - searchWidth
+	self.searchFrame.Position = UDim2.fromOffset(searchX, 9)
+	self.searchFrame.Size = UDim2.fromOffset(searchWidth, 30)
+	local titleX = 16 + 178 + 10
+	self.pageTitle.Position = UDim2.fromOffset(titleX, 14)
+	self.pageTitle.Size = UDim2.fromOffset(math.max(0, searchX - 10 - titleX), 20)
+
+	local sidebarWidth = if compact then COMPACT_SIDEBAR_WIDTH else SIDEBAR_WIDTH
+	self.sidebar.Position = UDim2.fromOffset(8, 48)
+	self.sidebar.Size = UDim2.new(0, sidebarWidth, 1, -56)
+	UI.setFill(self.sidebar, Theme.panel)
+	self.sidebarCorner.CornerRadius = UDim.new(0, Theme.radius.panel)
+	UI.setStroke(self.sidebarStroke, Theme.panelStroke)
+	self.tabList.Size = UDim2.new(1, 0, 1, -52)
 	self.footerText.Visible = not compact
 	self.footerLayout.HorizontalAlignment = if compact then Enum.HorizontalAlignment.Center else Enum.HorizontalAlignment.Left
-	for _, header in self.groupHeaders do
-		header.Visible = not compact
-	end
-	for _, tab in self.tabs do
-		tab.label.Visible = not compact
-		tab.glyph.AnchorPoint = Vector2.new(if compact then 0.5 else 0, 0.5)
-		tab.glyph.Position = if compact then UDim2.fromScale(0.5, 0.5) else UDim2.new(0, 10, 0.5, 0)
-		tab:arrange(compact)
+
+	self.pages.Position = UDim2.fromOffset(sidebarWidth + 16, 48)
+	self.pages.Size = UDim2.fromOffset(width - sidebarWidth - 24, height - 56)
+
+	self:placeStats()
+	self:renderTabs()
+	if self.current then
+		self:selectTab(self.current, true)
 	end
 end
 
 -- spec: title, icon, group, description
+-- Groups are collapsible tree nodes in the sidebar; tabs without a group share an unnamed one.
 function Window:addTab(spec)
-	if spec.group and spec.group ~= self.lastGroup then
-		self.lastGroup = spec.group
-		self.order += 1
-		local header = UI.text(self.tabList, spec.group, 10, Theme.dim, UI.bold, {
-			Name = spec.group,
-			Size = UDim2.new(1, 0, 0, if #self.groupHeaders == 0 then 20 else 28),
-			TextYAlignment = Enum.TextYAlignment.Bottom,
-			LayoutOrder = self.order,
-			Visible = not self.compact,
-		})
-		UI.padding(header, 10, 0, 0, 5)
-		table.insert(self.groupHeaders, header)
+	UI.pace()
+	local groupKey = spec.group or false
+	if not self.lastGroup or self.lastGroup.key ~= groupKey then
+		local group = { key = groupKey, name = spec.group, tabs = {}, collapsed = false }
+		self.lastGroup = group
+		table.insert(self.groups, group)
+		if spec.group then
+			self.order += 1
+			local first = #self.groups == 1
+			local header = UI.button(self.tabList, { Name = spec.group, Size = UDim2.new(1, 0, 0, 28), LayoutOrder = self.order })
+			local label = UI.text(header, spec.group, 10, "dim", "bold", {
+				Position = UDim2.fromOffset(10, 0),
+				Size = UDim2.new(1, -10, 1, -5),
+				TextYAlignment = Enum.TextYAlignment.Bottom,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			})
+			function group.paint()
+				header.Visible = not self.compact
+				header.Size = UDim2.new(1, 0, 0, if first then 20 else 28)
+				label.TextColor3 = Theme.dim
+			end
+			UI.paint(header, group.paint)
+			header.Activated:Connect(function()
+				group.collapsed = not group.collapsed
+				group.paint()
+				for _, tab in group.tabs do
+					tab:render()
+				end
+			end)
+		end
 	end
+	local group = self.lastGroup
+
 	self.order += 1
 	local button = UI.button(self.tabList, { Name = spec.title, Size = UDim2.new(1, 0, 0, 32), LayoutOrder = self.order })
-	UI.corner(button, 7)
+	local corner = UI.corner(button, 7)
 	local active = UI.frame(button, { Name = "Active", Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 0.82, Visible = false, ZIndex = 0 })
 	UI.corner(active, 7)
 	UI.gradient(active).Transparency = NumberSequence.new(0, 0.9)
-	local glyph = UI.icon(button, spec.icon, 16, Theme.sub, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0) })
-	local label = UI.text(button, spec.title, 13, Theme.sub, UI.regular, { Position = UDim2.fromOffset(36, 0), Size = UDim2.new(1, -46, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd })
+	local glyph = UI.icon(button, spec.icon, 16, "sub", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0) })
+	local label = UI.text(button, spec.title, 13, "sub", "regular", { Position = UDim2.fromOffset(36, 0), Size = UDim2.new(1, -46, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd })
 	local stroke = UI.stroke(button, 1)
 
-	local tab = setmetatable({ window = self, title = spec.title, button = button, active = active, glyph = glyph, label = label, stroke = stroke, sections = {}, columns = {}, weights = { 0, 0 } }, Tab)
+	local tab = setmetatable({
+		window = self,
+		title = spec.title,
+		icon = spec.icon,
+		group = if spec.group then group else nil,
+		groupName = spec.group,
+		button = button,
+		corner = corner,
+		active = active,
+		glyph = glyph,
+		label = label,
+		stroke = stroke,
+		sections = {},
+		columns = {},
+		weights = { 0, 0 },
+	}, Tab)
+	table.insert(group.tabs, tab)
+
 	tab.page = UI.new("ScrollingFrame", {
 		Name = spec.title,
 		Size = UDim2.fromScale(1, 1),
@@ -1330,7 +1818,7 @@ function Window:addTab(spec)
 	}, self.pages)
 	UI.list(tab.page, Enum.FillDirection.Vertical, 0)
 	if spec.description then
-		local description = UI.text(tab.page, spec.description, 12, Theme.sub, UI.regular, {
+		local description = UI.text(tab.page, spec.description, 12, "sub", "regular", {
 			Name = "Description",
 			Size = UDim2.new(1, 0, 0, 24),
 			TextYAlignment = Enum.TextYAlignment.Top,
@@ -1340,49 +1828,64 @@ function Window:addTab(spec)
 		UI.padding(description, 4, 4, 0, 0)
 	end
 	local columns = UI.frame(tab.page, { Name = "Columns", Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 2 })
-	UI.list(columns, Enum.FillDirection.Horizontal, 8)
+	local columnsList = UI.list(columns, Enum.FillDirection.Horizontal, 8)
+	local columnLists = {}
 	for index = 1, 2 do
 		tab.columns[index] = UI.frame(columns, { Name = `Column{index}`, Size = UDim2.new(0.5, -4, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = index })
-		UI.list(tab.columns[index], Enum.FillDirection.Vertical, 8)
+		columnLists[index] = UI.list(tab.columns[index], Enum.FillDirection.Vertical, 8)
 	end
-	if self.compact then
-		label.Visible = false
-		glyph.AnchorPoint = Vector2.new(0.5, 0.5)
-		glyph.Position = UDim2.fromScale(0.5, 0.5)
-		tab:arrange(true)
-	end
+	UI.paint(columns, function()
+		local gap = UDim.new(0, Theme.gap)
+		columnsList.Padding = gap
+		columnLists[1].Padding = gap
+		columnLists[2].Padding = gap
+		tab.page.ScrollBarImageColor3 = Theme.text
+	end)
+	tab:arrange(self.compact == true)
 
+	local function select()
+		self:selectTab(tab)
+	end
 	button.MouseEnter:Connect(function()
 		if self.current ~= tab then
-			UI.tween(button, { BackgroundTransparency = Theme.rowTransparency })
+			UI.tween(button, { BackgroundColor3 = Theme.row[1], BackgroundTransparency = Theme.row[2] })
 		end
 	end)
 	button.MouseLeave:Connect(function()
-		UI.tween(button, { BackgroundTransparency = 1 })
+		if self.current ~= tab then
+			UI.tween(button, { BackgroundTransparency = 1 })
+		end
 	end)
-	button.Activated:Connect(function()
-		self:selectTab(tab)
-	end)
+	button.Activated:Connect(select)
 	table.insert(self.tabs, tab)
+	tab:render()
 	if #self.tabs == 1 then
 		self:selectTab(tab)
 	end
 	return tab
 end
 
-function Window:selectTab(tab)
-	for _, other in self.tabs do
-		local on = other == tab
-		other.page.Visible = on
-		other.active.Visible = on
-		other.stroke.Transparency = if on then Theme.lineTransparency else 1
-		other.label.TextColor3 = if on then Theme.text else Theme.sub
-		other.glyph.ImageColor3 = if on then Library.accent else Theme.sub
-		other.button.BackgroundTransparency = 1
+function Window:renderTabs()
+	for _, tab in self.tabs do
+		tab:render()
 	end
+end
+
+-- keepScroll: re-select after a layout change without jumping to the top.
+function Window:selectTab(tab, keepScroll)
 	self.current = tab
+	if tab.group and tab.group.collapsed then
+		tab.group.collapsed = false
+		tab.group.paint()
+	end
+	for _, other in self.tabs do
+		other.page.Visible = other == tab
+		other:render()
+	end
 	self.pageTitle.Text = tab.title
-	tab.page.CanvasPosition = Vector2.zero
+	if not keepScroll then
+		tab.page.CanvasPosition = Vector2.zero
+	end
 end
 
 function Window:setVisible(visible)
@@ -1390,7 +1893,7 @@ function Window:setVisible(visible)
 	self.root.Visible = visible
 	self:closePopover()
 	self:updateBlur()
-	UI.tween(self.stats, { Position = if visible then STATS_OPEN else STATS_MINIMIZED }, TweenInfo.new(0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out))
+	UI.tween(self.stats, { Position = if visible then STATS_OPEN else STATS_MINIMIZED }, SLIDE)
 	if visible then
 		self.launcher.Visible = false
 		return
@@ -1400,7 +1903,7 @@ function Window:setVisible(visible)
 	self.launcherKey.Parent.Visible = key ~= false
 	self.launcher.Position = LAUNCHER_HIDDEN
 	self.launcher.Visible = true
-	UI.tween(self.launcher, { Position = LAUNCHER_SHOWN }, TweenInfo.new(0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out))
+	UI.tween(self.launcher, { Position = LAUNCHER_SHOWN }, SLIDE)
 end
 
 function Window:updateBlur()
@@ -1448,8 +1951,8 @@ function Window:openPopover(anchor, width, build)
 		BackgroundTransparency = 0.04,
 		Active = true,
 	})
-	UI.corner(frame, 9)
-	UI.stroke(frame, Theme.lineStrongTransparency)
+	UI.corner(frame, Theme.radius.panel)
+	UI.stroke(frame, Theme.lineStrong[2], Theme.lineStrong[1])
 	local padding = UI.padding(frame, 4, 4, 4, 4)
 	UI.list(frame, Enum.FillDirection.Vertical, 4)
 	self.popover = { anchor = anchor, frame = frame, padding = padding }
@@ -1496,18 +1999,19 @@ end
 -- image (optional): an asset shown at the start of the row, in its own colours.
 function Window:option(parent, text, selected, order, image)
 	local option = UI.button(parent, { Name = text, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = order })
-	UI.corner(option, 6)
-	UI.hover(option, 1, Theme.rowHoverTransparency)
+	UI.corner(option, Theme.radius.row)
+	UI.hover(option, "none", "rowHover")
 	-- With an image the check moves to the right edge, so the image starts the row instead of an empty check slot.
 	local textX, rightPad = 30, 6
+	local check = Library.accent
 	if image then
-		UI.icon(option, image, 20, WHITE, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0) })
-		UI.icon(option, "check", 14, Library.accent, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Visible = selected })
+		UI.icon(option, image, 20, WHITE, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0), ScaleType = Enum.ScaleType.Fit })
+		UI.icon(option, "check", 14, check, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Visible = selected })
 		textX, rightPad = 34, 28
 	else
-		UI.icon(option, "check", 14, Library.accent, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0), Visible = selected })
+		UI.icon(option, "check", 14, check, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0), Visible = selected })
 	end
-	UI.text(option, text, 12, if selected then Theme.text else Theme.sub, UI.regular, { Position = UDim2.fromOffset(textX, 0), Size = UDim2.new(1, -textX - rightPad, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd })
+	UI.text(option, text, 12, if selected then Theme.text else Theme.sub, "regular", { Position = UDim2.fromOffset(textX, 0), Size = UDim2.new(1, -textX - rightPad, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd })
 	return option
 end
 
@@ -1517,25 +2021,9 @@ function Window:buildOptions(popover, flag, spec, element)
 	if #values > 6 then
 		filter = UI.textbox(popover, { Name = "Filter", PlaceholderText = "Filter", Size = UDim2.new(1, 0, 0, 28), LayoutOrder = 1 })
 	end
-	local list = UI.new("ScrollingFrame", {
-		Name = "Options",
-		Size = UDim2.fromScale(1, 0),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		ScrollBarThickness = 3,
-		ScrollBarImageColor3 = WHITE,
-		ScrollBarImageTransparency = 0.8,
-		AutomaticCanvasSize = Enum.AutomaticSize.Y,
-		CanvasSize = UDim2.new(),
-		LayoutOrder = 2,
-	}, popover)
-	UI.list(list, Enum.FillDirection.Vertical, 2)
+	local list = UI.scroller(popover)
 	local function draw()
-		for _, child in list:GetChildren() do
-			if child:IsA("GuiObject") then
-				child:Destroy()
-			end
-		end
+		UI.clear(list)
 		local term = if filter then string.lower(filter.Text) else ""
 		local current = Library.flags[flag]
 		local count = 0
@@ -1565,7 +2053,7 @@ function Window:buildOptions(popover, flag, spec, element)
 			end)
 		end
 		if count == 0 then
-			local empty = UI.text(list, if #values == 0 then "Nothing here yet." else "Nothing matches.", 12, Theme.dim, UI.regular, { Size = UDim2.new(1, 0, 0, 30) })
+			local empty = UI.text(list, if #values == 0 then "Nothing here yet." else "Nothing matches.", 12, "dim", "regular", { Size = UDim2.new(1, 0, 0, 30) })
 			UI.padding(empty, 10)
 		end
 		list.Size = UDim2.new(1, 0, 0, math.min(math.max(count, 1) * 32, 200))
@@ -1577,12 +2065,99 @@ function Window:buildOptions(popover, flag, spec, element)
 	end
 end
 
+function Window:buildTree(popover, flag, spec, element)
+	local nodes = if type(spec.nodes) == "function" then spec.nodes() else spec.nodes
+	local filter = UI.textbox(popover, { Name = "Filter", PlaceholderText = "Filter", Size = UDim2.new(1, 0, 0, 28), LayoutOrder = 1 })
+	local list = UI.scroller(popover)
+	local function matches(node, term)
+		if term == "" or string.find(string.lower(node.text), term, 1, true) then
+			return true
+		end
+		for _, child in node.children or {} do
+			if matches(child, term) then
+				return true
+			end
+		end
+		return false
+	end
+	local draw
+	local function pick(value, picked)
+		local nextValue = table.clone(Library.flags[flag])
+		nextValue[value] = if picked then nil elseif spec.slider then spec.slider.default or spec.slider.min else true
+		element.set(nextValue)
+		draw()
+	end
+	-- A filter unfolds every branch on the way to a match.
+	local function add(node, depth, parentPath, term, state)
+		if not matches(node, term) then
+			return
+		end
+		state.count += 1
+		local path = parentPath .. "/" .. node.text
+		local leaf = node.children == nil
+		local picked = leaf and Library.flags[flag][node.value] ~= nil
+		local open = not leaf and (element.open[path] or term ~= "")
+		local line = UI.button(list, { Name = node.text, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = state.count })
+		UI.corner(line, Theme.radius.row)
+		UI.hover(line, "none", "rowHover")
+		local x = 6 + depth * 16
+		if leaf then
+			UI.icon(line, "check", 14, Library.accent, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, x, 0.5, 0), Visible = picked })
+		else
+			UI.icon(line, "chevron-down", 14, "sub", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, x, 0.5, 0), Rotation = if open then 0 else -90 })
+		end
+		x += 20
+		if node.icon then
+			UI.icon(line, node.icon, 20, WHITE, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, x, 0.5, 0), ScaleType = Enum.ScaleType.Fit })
+			x += 26
+		end
+		local right = if picked and spec.slider then 146 else 6
+		UI.text(line, node.text, 12, if leaf and not picked then Theme.sub else Theme.text, if leaf then "regular" else "label", { Position = UDim2.fromOffset(x, 0), Size = UDim2.new(1, -x - right, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd })
+		if picked and spec.slider then
+			local holder, show
+			holder, show = UI.slider(line, spec.slider, 140, function(value)
+				local nextValue = table.clone(Library.flags[flag])
+				nextValue[node.value] = show(value)
+				element.set(nextValue)
+			end, false)
+			holder.AnchorPoint = Vector2.new(1, 0.5)
+			holder.Position = UDim2.new(1, -4, 0.5, 0)
+			show(Library.flags[flag][node.value])
+		end
+		line.Activated:Connect(function()
+			if leaf then
+				pick(node.value, picked)
+			else
+				element.open[path] = not element.open[path]
+				draw()
+			end
+		end)
+		if open then
+			for _, child in node.children do
+				add(child, depth + 1, path, term, state)
+			end
+		end
+	end
+	function draw()
+		UI.clear(list)
+		local state = { count = 0 }
+		local term = string.lower(filter.Text)
+		for _, node in nodes do
+			add(node, 0, "", term, state)
+		end
+		if state.count == 0 then
+			local empty = UI.text(list, if #nodes == 0 then "Nothing here yet." else "Nothing matches.", 12, "dim", "regular", { Size = UDim2.new(1, 0, 0, 30) })
+			UI.padding(empty, 10)
+		end
+		list.Size = UDim2.new(1, 0, 0, math.min(math.max(state.count, 1) * 32, TREE_HEIGHT))
+	end
+	draw()
+	filter:GetPropertyChangedSignal("Text"):Connect(draw)
+end
+
 -- Saturation/value square, hue bar and hex box. Every change goes through element.set.
 function Window:buildPicker(popover, flag, element)
-	self.popover.padding.PaddingLeft = UDim.new(0, 10)
-	self.popover.padding.PaddingRight = UDim.new(0, 10)
-	self.popover.padding.PaddingTop = UDim.new(0, 10)
-	self.popover.padding.PaddingBottom = UDim.new(0, 10)
+	UI.setPadding(self.popover.padding, 10, 10, 10, 10)
 	popover:FindFirstChildOfClass("UIListLayout").Padding = UDim.new(0, 10)
 	local hue, saturation, value = Library.flags[flag]:ToHSV()
 
@@ -1591,7 +2166,7 @@ function Window:buildPicker(popover, flag, element)
 	local whiteFade = UI.frame(square, { Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 0 })
 	UI.corner(whiteFade, 6)
 	UI.new("UIGradient", { Transparency = NumberSequence.new(0, 1) }, whiteFade)
-	local blackFade = UI.frame(square, { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(), BackgroundTransparency = 0 })
+	local blackFade = UI.frame(square, { Size = UDim2.fromScale(1, 1), BackgroundColor3 = BLACK, BackgroundTransparency = 0 })
 	UI.corner(blackFade, 6)
 	UI.new("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(1, 0) }, blackFade)
 	local cursor = UI.frame(square, { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(12, 12), ZIndex = 3 })
@@ -1607,7 +2182,7 @@ function Window:buildPicker(popover, flag, element)
 	UI.new("UIGradient", { Color = ColorSequence.new(rainbow) }, hueBar)
 	local hueKnob = UI.frame(hueBar, { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(12, 12), BackgroundColor3 = WHITE, BackgroundTransparency = 0, ZIndex = 2 })
 	UI.corner(hueKnob)
-	UI.stroke(hueKnob, 0.6, Color3.new())
+	UI.stroke(hueKnob, 0.6, BLACK)
 
 	local hex = UI.textbox(popover, { Name = "Hex", Size = UDim2.new(1, 0, 0, 28), LayoutOrder = 3 })
 	local function paint(commit)
@@ -1661,19 +2236,20 @@ function Window:search(term)
 	self.hits = hits
 	self:openPopover(self.searchFrame, 300, function(popover)
 		for index, entry in hits do
-			local result = UI.button(popover, { Name = entry.title, Size = UDim2.new(1, 0, 0, 38), BackgroundTransparency = if index == 1 then Theme.rowHoverTransparency else 1, LayoutOrder = index })
-			UI.corner(result, 6)
-			UI.hover(result, if index == 1 then Theme.rowHoverTransparency else 1, Theme.rowHoverTransparency)
+			local result = UI.button(popover, { Name = entry.title, Size = UDim2.new(1, 0, 0, 38), LayoutOrder = index })
+			UI.setFill(result, if index == 1 then Theme.rowHover else NONE)
+			UI.corner(result, Theme.radius.row)
+			UI.hover(result, if index == 1 then "rowHover" else "none", "rowHover")
 			UI.padding(result, 9)
 			UI.list(result, Enum.FillDirection.Vertical, 1, Enum.VerticalAlignment.Center)
-			UI.text(result, entry.title, 12, Theme.text, UI.semibold, { Size = UDim2.new(1, 0, 0, 15) })
-			UI.text(result, `{entry.tab.title} › {entry.section}`, 11, Theme.dim, UI.regular, { Size = UDim2.new(1, 0, 0, 13), LayoutOrder = 2 })
+			UI.text(result, entry.title, 12, "text", "semibold", { Size = UDim2.new(1, 0, 0, 15) })
+			UI.text(result, `{entry.tab.title} › {entry.section}`, 11, "dim", "regular", { Size = UDim2.new(1, 0, 0, 13), LayoutOrder = 2 })
 			result.Activated:Connect(function()
 				self:reveal(entry)
 			end)
 		end
 		if #hits == 0 then
-			local empty = UI.text(popover, "No feature matches that.", 12, Theme.dim, UI.regular, { Size = UDim2.new(1, 0, 0, 30) })
+			local empty = UI.text(popover, "No feature matches that.", 12, "dim", "regular", { Size = UDim2.new(1, 0, 0, 30) })
 			UI.padding(empty, 9)
 		end
 	end)
@@ -1691,29 +2267,29 @@ function Window:reveal(entry)
 	entry.stroke.Color = Library.accent
 	entry.stroke.Transparency = 0
 	task.delay(0.9, function()
-		UI.tween(entry.stroke, { Color = WHITE, Transparency = 0.945 }, TweenInfo.new(0.4))
+		UI.tween(entry.stroke, { Color = Theme.rowStroke[1], Transparency = Theme.rowStroke[2] }, TweenInfo.new(0.4))
 	end)
 end
 
 -- spec: title, content, buttons = { { title, variant ("primary" | "danger"), callback } }
 function Window:dialog(spec)
 	local scrim = UI.button(self.root, { Name = "Dialog", Size = UDim2.fromScale(1, 1), BackgroundColor3 = rgb(8, 8, 12), BackgroundTransparency = 0.4, ZIndex = 20, Modal = true })
-	UI.corner(scrim, 12)
+	UI.corner(scrim, Theme.radius.window)
 	local box = UI.frame(scrim, {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
 		Size = UDim2.fromOffset(340, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundColor3 = rgb(40, 42, 47),
+		BackgroundColor3 = Theme.dialog,
 		BackgroundTransparency = 0.03,
 		Active = true,
 	})
-	UI.corner(box, 12)
-	UI.stroke(box, Theme.lineStrongTransparency)
+	UI.corner(box, Theme.radius.window)
+	UI.stroke(box, Theme.lineStrong[2], Theme.lineStrong[1])
 	UI.padding(box, 16, 16, 16, 16)
 	UI.list(box, Enum.FillDirection.Vertical, 6)
-	UI.text(box, spec.title, 14, Theme.text, UI.bold, { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 1 })
-	UI.text(box, spec.content or "", 12, Theme.sub, UI.regular, { Size = UDim2.new(1, 0, 0, 15), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 2 })
+	UI.text(box, spec.title, 14, "text", "bold", { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 1 })
+	UI.text(box, spec.content or "", 12, "sub", "regular", { Size = UDim2.new(1, 0, 0, 15), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 2 })
 	local actions = UI.frame(box, { Name = "Actions", Size = UDim2.new(1, 0, 0, 38), LayoutOrder = 3 })
 	UI.padding(actions, 0, 0, 8, 0)
 	UI.list(actions, Enum.FillDirection.Horizontal, 6, Enum.VerticalAlignment.Center, Enum.HorizontalAlignment.Right)
@@ -1723,16 +2299,17 @@ function Window:dialog(spec)
 			Name = choice.title,
 			Size = UDim2.fromOffset(0, 30),
 			AutomaticSize = Enum.AutomaticSize.X,
-			BackgroundColor3 = if choice.variant == "danger" then Theme.danger else WHITE,
-			BackgroundTransparency = if filled then 0 else Theme.rowHoverTransparency,
+			BackgroundColor3 = if choice.variant == "danger" then Theme.danger elseif filled then WHITE else Theme.rowHover[1],
+			BackgroundTransparency = if filled then 0 else Theme.rowHover[2],
 			LayoutOrder = index,
 		})
-		UI.corner(button, 7)
+		UI.corner(button, Theme.radius.field)
 		UI.padding(button, 14)
 		if choice.variant == "primary" then
 			UI.gradient(button, false)
 		end
-		UI.text(button, choice.title, 12, if filled then WHITE else Theme.text, UI.semibold, { Size = UDim2.fromScale(0, 1), AutomaticSize = Enum.AutomaticSize.X })
+		local textColor = if choice.variant == "primary" then Theme.onAccent elseif filled then WHITE else Theme.text
+		UI.text(button, choice.title, 12, textColor, "semibold", { Size = UDim2.fromScale(0, 1), AutomaticSize = Enum.AutomaticSize.X })
 		button.Activated:Connect(function()
 			scrim:Destroy()
 			Library.fire(choice.callback)
@@ -1764,7 +2341,7 @@ function Library.notify(spec)
 		BackgroundTransparency = 0.04,
 	})
 	UI.corner(card, 10)
-	UI.stroke(card, Theme.lineStrongTransparency)
+	UI.stroke(card, Theme.lineStrong[2], Theme.lineStrong[1])
 	-- Stripe and timer sit on the card itself; the list layout only arranges the content row.
 	local stripe = UI.frame(card, { Name = "Stripe", Position = UDim2.fromOffset(6, 10), Size = UDim2.new(0, 3, 1, -20), BackgroundColor3 = WHITE, BackgroundTransparency = 0 })
 	UI.corner(stripe)
@@ -1781,14 +2358,14 @@ function Library.notify(spec)
 	UI.fill(body)
 	UI.list(body, Enum.FillDirection.Vertical, 3)
 	UI.padding(body, 0, 0, 1, 0)
-	UI.text(body, spec.title, 13, Theme.text, UI.bold, { Size = UDim2.new(1, 0, 0, 15), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true })
+	UI.text(body, spec.title, 13, Theme.text, "bold", { Size = UDim2.new(1, 0, 0, 15), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true })
 	if spec.content then
-		UI.text(body, spec.content, 12, Theme.sub, UI.regular, { Size = UDim2.new(1, 0, 0, 14), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 2 })
+		UI.text(body, spec.content, 12, Theme.sub, "regular", { Size = UDim2.new(1, 0, 0, 14), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 2 })
 	end
 
 	local close = UI.button(content, { Name = "Close", Size = UDim2.fromOffset(22, 22), LayoutOrder = 3 })
 	UI.corner(close, 6)
-	UI.hover(close, 1, Theme.rowHoverTransparency)
+	UI.hover(close, "none", "rowHover")
 	UI.icon(close, "x", 12, Theme.dim, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) })
 
 	-- Time left, drained left to right along the bottom edge.
@@ -1833,7 +2410,7 @@ function Library.addSettingsTab(window, group)
 	local dots = {}
 	local function markPreset(color)
 		for _, dot in dots do
-			dot.ring.Transparency = if dot.color == color then 0 else 1
+			dot.ring.Transparency = if dot.color:ToHex() == color:ToHex() then 0 else 1
 		end
 	end
 	local accent = interface:addColor("__accent", { title = "Accent color", description = "Used for selections, switches and highlights.", default = Library.accent, callback = function(color)
@@ -1846,7 +2423,7 @@ function Library.addSettingsTab(window, group)
 		for index, color in ACCENT_PRESETS do
 			local dot = UI.button(holder, { Name = color:ToHex(), Size = UDim2.fromOffset(18, 18), BackgroundColor3 = color, BackgroundTransparency = 0, LayoutOrder = index })
 			UI.corner(dot)
-			local ring = UI.new("UIStroke", { Color = color, Thickness = 2, Transparency = 1 }, dot)
+			local ring = UI.new("UIStroke", { Color = if color == WHITE then rgb(120, 120, 120) else color, Thickness = 2, Transparency = 1 }, dot)
 			table.insert(dots, { color = color, ring = ring })
 			dot.Activated:Connect(function()
 				accent.set(color)
@@ -1854,13 +2431,13 @@ function Library.addSettingsTab(window, group)
 		end
 	end)
 	markPreset(Library.accent)
-	interface:addSlider("__opacity", { title = "Window opacity", min = 40, max = 100, step = 1, default = math.round((1 - Theme.windowTransparency) * 100), suffix = "%", callback = function(percent)
+	interface:addSlider("__opacity", { title = "Window opacity", min = 40, max = 100, step = 1, default = Theme.opacity, suffix = "%", callback = function(percent)
 		window.root.BackgroundTransparency = 1 - percent / 100
 	end })
 	interface:addToggle("__blur", { title = "Background blur", description = "Blurs the game while the window is open.", default = false, callback = function()
 		window:updateBlur()
 	end })
-	interface:addToggle("__stats", { title = "Stats bar", description = "FPS, ping and more at the top of the screen.", default = true, callback = function(on)
+	interface:addToggle("__stats", { title = "Stats bar", description = "FPS, ping and more on screen.", default = true, callback = function(on)
 		window.stats.Visible = on
 		window:refreshStats()
 	end })
