@@ -1360,7 +1360,7 @@ end
 local ASSET_URL = "https://raw.githubusercontent.com/0x2004c/HydraUi/main/assets/"
 -- Cache names carry a version: the purple three-headed logo replaced the red one under the same URL,
 -- and a cached HidraHub/logo.png would keep showing the old picture.
-local LOGO_FILE = "HidraHub/logo-v2.png"
+local LOGO_FILE = "HidraHub/logo-v3.png"
 local CUBE_FILE = "HidraHub/cube.png"
 
 -- A repository image cached in the workspace and shown through getcustomasset; nil when the executor
