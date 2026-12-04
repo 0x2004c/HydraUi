@@ -1358,9 +1358,9 @@ end
 -- The hub logo, downloaded once from this repository into HidraHub/logo.png and shown through
 -- getcustomasset (no Roblox upload needed). nil when the executor can't (Studio, no file functions).
 local ASSET_URL = "https://raw.githubusercontent.com/0x2004c/HydraUi/main/assets/"
--- Cache names carry a version: the purple three-headed logo replaced the red one under the same URL,
+-- Cache names carry a version: each new logo (red, purple hydra, AWM) replaced the last under the same URL,
 -- and a cached HidraHub/logo.png would keep showing the old picture.
-local LOGO_FILE = "HidraHub/logo-v3.png"
+local LOGO_FILE = "HidraHub/logo-v4.png"
 local CUBE_FILE = "HidraHub/cube.png"
 
 -- A repository image cached in the workspace and shown through getcustomasset; nil when the executor
